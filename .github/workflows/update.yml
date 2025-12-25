@@ -1,0 +1,102 @@
+name: Xu Ly Dang Ky Va Cap Nhat
+on:
+  schedule:
+    - cron: '0 * * * *'
+  issues:
+    types: [opened]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v3
+
+      - name: Xu ly Database
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EMAIL_USER: ${{ secrets.EMAIL_USER }}
+          EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
+        run: |
+          sudo apt-get install -y sshpass sqlite3 swaks
+
+          # 1. Tải database từ Server
+          sshpass -p "${{ secrets.SFTP_PASS }}" sftp -o StrictHostKeyChecking=no -P ${{ secrets.SFTP_PORT }} ${{ secrets.SFTP_USER }}@${{ secrets.SFTP_HOST }} <<EOF
+          get plugins/AuthMe/authme.db authme.db
+          bye
+          EOF
+
+          if [[ "${{ github.event_name }}" == "issues" ]]; then
+            TITLE="${{ github.event.issue.title }}"
+            BODY="${{ github.event.issue.body | xargs }}" # Xóa khoảng trắng
+
+            # --- LỆNH: GỬI MÃ XÁC NHẬN ---
+            if [[ "$TITLE" == SEND_CODE:* ]]; then
+              USER_NAME=$(echo "$TITLE" | cut -d':' -f2 | xargs)
+              INPUT_EMAIL=$(echo "$BODY" | xargs)
+              
+              # Tìm email trong DB (ép về chữ thường để so sánh)
+              DB_EMAIL=$(sqlite3 authme.db "SELECT email FROM authme WHERE username='${USER_NAME,,}';")
+              
+              if [[ "${DB_EMAIL,,}" == "${INPUT_EMAIL,,}" && "$DB_EMAIL" != "" ]]; then
+                VERIFY_CODE=$(shuf -i 100000-999999 -n 1)
+                swaks --to "$DB_EMAIL" --from "$EMAIL_USER" \
+                  --header "Subject: [HIKARINODE] Ma xac nhan doi mat khau" \
+                  --body "Chao $USER_NAME, ma xac nhan cua ban la: $VERIFY_CODE" \
+                  --server smtp.gmail.com --port 587 --auth-user "$EMAIL_USER" --auth-password "$EMAIL_PASS" -tls
+                
+                gh issue comment ${{ github.event.issue.number }} --body "VERIFY_CODE_IS:$VERIFY_CODE"
+              else
+                gh issue comment ${{ github.event.issue.number }} --body "ERROR_MSG:Sai tên nhân vật hoặc Email không khớp!"
+                gh issue close ${{ github.event.issue.number }}
+              fi
+              exit 0
+            fi
+
+            # --- LỆNH: ĐĂNG KÝ (REG) ---
+            if [[ "$TITLE" == REG:* ]]; then
+              USER_NAME=$(echo "$TITLE" | cut -d':' -f2 | xargs)
+              USER_PASS=$(echo "$BODY" | cut -d'|' -f1)
+              USER_EMAIL=$(echo "$BODY" | cut -d'|' -f2)
+              
+              SALT=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 16)
+              HASH_PASS=$(echo -n "$USER_PASS" | sha256sum | awk '{print $1}')
+              FINAL_HASH=$(echo -n "${HASH_PASS}${SALT}" | sha256sum | awk '{print $1}')
+              AUTHME_PASS="\$SHA\$${SALT}\$${FINAL_HASH}"
+              
+              sqlite3 authme.db "INSERT INTO authme (username, realname, password, email, ip, regdate, regip, world, x, y, z) VALUES ('${USER_NAME,,}', '${USER_NAME}', '$AUTHME_PASS', '$USER_EMAIL', '127.0.0.1', $(date +%s%3N), '127.0.0.1', 'world', 0, 0, 0);"
+            fi
+
+            # --- LỆNH: ĐỔI MẬT KHẨU (FORGOT) ---
+            if [[ "$TITLE" == FORGOT:* ]]; then
+              USER_NAME=$(echo "$TITLE" | cut -d':' -f2 | xargs)
+              NEW_PASS=$(echo "$BODY" | cut -d'|' -f1)
+              
+              SALT=$(head /dev/urandom | tr -dc A-Za-z0-9 | head -c 16)
+              HASH_PASS=$(echo -n "$NEW_PASS" | sha256sum | awk '{print $1}')
+              FINAL_HASH=$(echo -n "${HASH_PASS}${SALT}" | sha256sum | awk '{print $1}')
+              AUTHME_PASS="\$SHA\$${SALT}\$${FINAL_HASH}"
+              
+              sqlite3 authme.db "UPDATE authme SET password='$AUTHME_PASS' WHERE username='${USER_NAME,,}';"
+            fi
+
+            # Gửi file trả lại Server
+            sshpass -p "${{ secrets.SFTP_PASS }}" sftp -o StrictHostKeyChecking=no -P ${{ secrets.SFTP_PORT }} ${{ secrets.SFTP_USER }}@${{ secrets.SFTP_HOST }} <<EOF
+            put authme.db plugins/AuthMe/authme.db
+            bye
+          EOF
+          fi
+
+      - name: Cap nhat danh sach Web
+        run: |
+          sqlite3 authme.db "SELECT json_group_array(json_object('u', username, 'e', email)) FROM authme;" > user_data.json
+          git config --global user.name 'Bot'
+          git config --global user.email 'bot@hikarinode.com'
+          git add authme.db user_data.json
+          git commit -m "Update DB" || exit 0
+          git push
